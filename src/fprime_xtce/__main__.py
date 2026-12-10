@@ -15,6 +15,8 @@ from pathlib import Path
 from .convert import convert_fprime_types, generate_xtce_parameters, ConversionMode
 from .container_generation import generate_xtce_containers, generate_xtce_commands
 from .xtce import build_xtce_structure, write_xtce_xml
+from .utilities import name_range_types
+from .vectors import expand_vectors
 
 def exit_on_errors(result):
     """Check conversion result for errors and print them.
@@ -90,6 +92,11 @@ def main(args=None):
     except KeyError:
         print("[ERROR] metadata.deploymentName missing from F Prime dictionary")
         return 1
+    # Step 0: Rewrite types XTCE cannot name or reference in the way F Prime does
+    #     Range types are given legal XTCE names, and each use of a vector becomes a size followed by an array
+    name_range_types(json_data)
+    json_data = expand_vectors(json_data, deployment)
+
     # Step 1: Convert F Prime types to XTCE types for use in telemetry channels
     #     This processes:
     #         - Dictionary types

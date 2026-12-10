@@ -221,3 +221,60 @@ def get_or_create_nested_space_system(root: Dict[str, Any], namespace_path: List
         current = found
 
     return current
+
+
+def range_type_name(range_type):
+    """ XTCE name of an F Prime range type
+
+    F Prime names range types as written in FPP (e.g. "U8 in [0, 10)"), which is not a legal XTCE name. This derives
+    a legal name from the base type and bounds: lower bounds use "ge" (inclusive) or "gt" (exclusive), upper bounds
+    use "le" or "lt", a minus sign is "n" and a decimal point is "p".
+
+    Examples:
+        "U8 in [0, 10)" -> "U8_ge_0_lt_10"
+        "F32 in (--, -10.5]" -> "F32_le_n10p5"
+
+    Args:
+        range_type: F Prime range type descriptor
+    Returns:
+        name of the XTCE type that represents the range type
+    """
+    def text(value):
+        """ Bound value using only characters legal in XTCE names """
+        return repr(value).replace("-", "n").replace(".", "p").replace("+", "")
+
+    name = range_type["baseType"]["name"]
+    for key, inclusive, exclusive in (("lowerBound", "ge", "gt"), ("upperBound", "le", "lt")):
+        bound = range_type.get(key)
+        if bound is not None:
+            name += f"_{inclusive if bound['inclusive'] else exclusive}_{text(bound['value'])}"
+    return name if name != range_type["baseType"]["name"] else f"{name}_unbounded"
+
+
+def name_range_types(fprime_data):
+    """ Give each range type descriptor within the F Prime data its XTCE name (see range_type_name)
+
+    The FPP name of the range is kept as "fppName". Descriptors already named are left unchanged.
+
+    Args:
+        fprime_data: F Prime dictionary, or any part of it, updated in place
+    Returns:
+        list of the distinct range type descriptors found, in the order found
+    """
+    found = {}
+
+    def visit(data):
+        """ Search dictionaries and lists for range type descriptors """
+        if isinstance(data, dict):
+            if data.get("kind") == "range" and "baseType" in data:
+                if "fppName" not in data:
+                    data["fppName"] = data["name"]
+                    data["name"] = range_type_name(data)
+                found.setdefault(data["name"], data)
+            for value in data.values():
+                visit(value)
+        elif isinstance(data, list):
+            for value in data:
+                visit(value)
+    visit(fprime_data)
+    return list(found.values())

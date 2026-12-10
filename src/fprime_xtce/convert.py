@@ -11,7 +11,7 @@ from enum import Enum
 from collections.abc import Mapping
 from .type_converter import convert_type_definitions, convert_to_xtce_reference, string_size_tag_bits
 from .primitive_types import BASE_FPRIME_TYPES, SPACE_PACKET_TYPES, BASE_PARAMETERS
-from .utilities import safe_combine, formal_parameter_types, xtce_names
+from .utilities import safe_combine, formal_parameter_types, xtce_names, name_range_types
 
 
 class ConversionMode(Enum):
@@ -72,6 +72,10 @@ def convert_fprime_types(fprime_dict, mode=ConversionMode.TELEMETRY_AND_EVENTS, 
     xtce_types = safe_combine(xtce_types, convert_type_definitions(fprime_dict["typeDefinitions"], detected_string_types,
                                                                   deployment, is_command, size_tag_bits))
 
+    # Range types are described where they are used (e.g. as array elements and struct members), so convert them all
+    xtce_types = safe_combine(xtce_types, convert_type_definitions(name_range_types(fprime_dict), detected_string_types,
+                                                                  deployment, is_command, size_tag_bits))
+
     # Second, convert channel types from the telemetry channel definitions. This must strip out qualified identifiers
     # since those be defined in step one.
     if mode in [ConversionMode.TELEMETRY, ConversionMode.TELEMETRY_AND_EVENTS]:
@@ -84,6 +88,9 @@ def convert_fprime_types(fprime_dict, mode=ConversionMode.TELEMETRY_AND_EVENTS, 
     if mode in [ConversionMode.COMMANDS, ConversionMode.TELEMETRY_AND_EVENTS]:
         parameters = formal_parameter_types(fprime_dict[mode.value])
         parameters = [param for param in parameters if param["kind"] != "qualifiedIdentifier"]
+        # Event parameters are not emitted as XTCE parameters, so nothing would hold the size of a vector in an event
+        if not is_command:
+            parameters = [param for param in parameters if param["kind"] != "vector"]
         xtce_types = safe_combine(xtce_types, convert_type_definitions(parameters, detected_string_types, deployment,
                                                                       is_command, size_tag_bits))
 
