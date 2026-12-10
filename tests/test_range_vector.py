@@ -245,6 +245,26 @@ class TestVectorAnalysis(unittest.TestCase):
         with self.assertRaises(ValueError):
             VectorAnalysis(definitions).convertible_definitions("Deployment")
 
+    def test_size_types_shared(self):
+        """Vectors of one maximum size share a size type, whether or not the length type is an alias, and it is named
+        apart from a range of the dictionary with the same bounds"""
+        aliased = self.analysis.size_type(vector("Rv.A", U8, 4, identifier("FwSizeStoreType")))
+        self.assertEqual(aliased, self.analysis.size_type(vector("Rv.B", U8, 4, U16)))
+        user = range_type("U16 in [--, 4]", U16, None, (4, True))
+        self.assertNotEqual(aliased["name"], range_type_name(user))
+
+    def test_size_name_collision_rejected(self):
+        """An item named as the size of a vector alongside it is an error"""
+        dictionary = copy.deepcopy(self.dictionary)
+        dictionary["telemetryChannels"].append({"name": "Rv.comp.Bytes_size", "type": U8, "id": 599})
+        with self.assertRaisesRegex(ValueError, "Bytes_size"):
+            expand_vectors(dictionary, "Deployment")
+        dictionary = copy.deepcopy(self.dictionary)
+        command = next(c for c in dictionary["commands"] if c["name"] == "Rv.comp.SET_VECTORS")
+        command["formalParams"].append({"name": "values_size", "type": U8})
+        with self.assertRaisesRegex(ValueError, "values_size"):
+            expand_vectors(dictionary, "Deployment")
+
     def test_size_type_must_be_integer(self):
         """The length representation type must resolve to an integer"""
         for length_type in (F32, identifier("Rv.Limits"), identifier("Not.Defined")):
@@ -291,9 +311,9 @@ class TestVectorAnalysis(unittest.TestCase):
         self.assertEqual(channels["Rv.comp.Holder"]["type"], identifier("Rv.Holder"))
         self.assertEqual(channels["Rv.comp.Bytes_size"]["vectorSizeOf"], "Rv.comp.Bytes")
         size_type = channels["Rv.comp.Bytes_size"]["type"]
-        self.assertEqual((size_type["kind"], size_type["name"], size_type["baseType"]), ("range", "U16_le_4", U16))
+        self.assertEqual((size_type["kind"], size_type["name"], size_type["baseType"]), ("range", "U16_vector_size_4", U16))
         self.assertEqual(size_type["upperBound"], {"value": 4, "inclusive": True})
-        self.assertEqual(channels["Rv.comp.Duties_size"]["type"]["name"], "U8_le_3")
+        self.assertEqual(channels["Rv.comp.Duties_size"]["type"]["name"], "U8_vector_size_3")
         use = channels["Rv.comp.Bytes"]["type"]
         self.assertEqual(use["kind"], "vector")
         self.assertEqual(use["name"], "Rv.Bytes_in_Rv_comp_Bytes")
@@ -388,8 +408,8 @@ class TestRangeVectorGeneration(unittest.TestCase):
 
     def test_vector_channel(self):
         """A vector channel is a size parameter followed by an array sized by it, in one container"""
-        self.assertEqual(self.find("Parameter", "Bytes_size").get("parameterTypeRef"), "/TestDeployment/U16_le_4")
-        self.assertEqual(self.find("Parameter", "Duties_size").get("parameterTypeRef"), "/TestDeployment/U8_le_3")
+        self.assertEqual(self.find("Parameter", "Bytes_size").get("parameterTypeRef"), "/TestDeployment/U16_vector_size_4")
+        self.assertEqual(self.find("Parameter", "Duties_size").get("parameterTypeRef"), "/TestDeployment/U8_vector_size_3")
         self.assertEqual(self.find("Parameter", "Bytes").get("parameterTypeRef"),
                          "/TestDeployment/Rv/Bytes_in_Rv_comp_Bytes")
         array_type = self.find("ArrayParameterType", "Bytes_in_Rv_comp_Bytes")
@@ -429,14 +449,14 @@ class TestRangeVectorGeneration(unittest.TestCase):
         refs = [(arg.get("name"), arg.get("argumentTypeRef")) for arg in command.iter(f"{XTCE_NS}Argument")]
         self.assertEqual(refs, [
             ("before", "/TestDeployment/U8"),
-            ("values_size", "/TestDeployment/U16_le_4"),
+            ("values_size", "/TestDeployment/U16_vector_size_4"),
             ("values", "/TestDeployment/Rv/Bytes_in_Rv_comp_SET_VECTORS_values"),
-            ("duties_size", "/TestDeployment/U8_le_3"),
+            ("duties_size", "/TestDeployment/U8_vector_size_3"),
             ("duties", "/TestDeployment/Rv/Duties_in_Rv_comp_SET_VECTORS_duties"),
         ])
         entries = [entry.get("argumentRef") for entry in command.iter(f"{XTCE_NS}ArgumentRefEntry")]
         self.assertEqual(entries, ["before", "values_size", "values", "duties_size", "duties"])
-        size_range = self.find("IntegerArgumentType", "U16_le_4").find(f"{XTCE_NS}ValidRangeSet/{XTCE_NS}ValidRange")
+        size_range = self.find("IntegerArgumentType", "U16_vector_size_4").find(f"{XTCE_NS}ValidRangeSet/{XTCE_NS}ValidRange")
         self.assertEqual(size_range.attrib, {"maxInclusive": "4"})
         array_type = self.find("ArrayArgumentType", "Bytes_in_Rv_comp_SET_VECTORS_values")
         dynamic = array_type.find(f".//{XTCE_NS}EndingIndex/{XTCE_NS}DynamicValue")

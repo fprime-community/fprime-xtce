@@ -123,11 +123,12 @@ class VectorAnalysis:
             "baseType": base_type,
             "upperBound": {"value": vector["maxSize"], "inclusive": True},
         }
-        size_type["fppName"] = f"{length_type['name']} in [0, {vector['maxSize']}]"
-        size_type["name"] = range_type_name(size_type)
+        # Named apart from the ranges of the dictionary, and after the integer type such that vectors may share it
+        size_type["fppName"] = f"{base_type['name']} in [0, {vector['maxSize']}]"
+        size_type["name"] = f"{base_type['name']}_vector_size_{vector['maxSize']}"
         return size_type
 
-    def expand(self, item, owner="", deployment=None, is_command=False):
+    def expand(self, item, owner="", deployment=None, is_command=False, siblings=()):
         """ Expand a channel, event parameter or command argument into the items that represent it in XTCE
 
         Args:
@@ -135,6 +136,7 @@ class VectorAnalysis:
             owner: name of the event or command the formal parameter belongs to, empty for channels
             deployment: root SpaceSystem name, used to reference the size parameter in telemetry
             is_command: True for command arguments, which reference the size argument by its bare name
+            siblings: names of the items alongside this one, which the name of the size item must not repeat
         Returns:
             [item] when it is not a vector, [size item, array item] when it is
         """
@@ -142,14 +144,19 @@ class VectorAnalysis:
         if vector is None:
             return [item]
         size_name = f"{item['name']}{SIZE_SUFFIX}"
+        if size_name in siblings:
+            raise ValueError(f"Vector {owner or item['name']} needs the name {size_name}, which the dictionary defines")
         qualified_use = f"{owner}.{item['name']}" if owner else item["name"]
         if is_command:
             size_reference = size_name
         else:
             size_reference = convert_to_xtce_reference(f"{qualified_use}{SIZE_SUFFIX}", deployment or "")
+        use_name = f"{vector['qualifiedName']}_in_{qualified_use.replace('.', '_')}"
+        if use_name in self.definitions:
+            raise ValueError(f"Vector {qualified_use} needs the type name {use_name}, which the dictionary defines")
         use_type = {
             "kind": "vector",
-            "name": f"{vector['qualifiedName']}_in_{qualified_use.replace('.', '_')}",
+            "name": use_name,
             "elementType": vector["elementType"],
             "maxSize": vector["maxSize"],
             "sizeReference": size_reference,
@@ -185,8 +192,9 @@ def expand_vectors(fprime_dict, deployment):
                          vectorSizeParameter=SIZE_PARAMETER)
 
     channels = []
+    channel_names = {channel["name"] for channel in fprime_dict.get("telemetryChannels", [])}
     for channel in fprime_dict.get("telemetryChannels", []):
-        expansion = analysis.expand(channel, deployment=deployment)
+        expansion = analysis.expand(channel, deployment=deployment, siblings=channel_names)
         if len(expansion) == 1:
             channels.append(channel)
         else:
@@ -199,7 +207,8 @@ def expand_vectors(fprime_dict, deployment):
         expanded_dict[section] = [
             dict(item, formalParams=[
                 expanded for param in item["formalParams"]
-                for expanded in analysis.expand(param, item["name"], deployment, is_command)
+                for expanded in analysis.expand(param, item["name"], deployment, is_command,
+                                                {sibling["name"] for sibling in item["formalParams"]})
             ]) for item in fprime_dict.get(section, [])
         ]
     return expanded_dict
