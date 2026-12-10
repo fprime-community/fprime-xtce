@@ -77,12 +77,19 @@ def generate_xtce_containers(fprime_dict, xtce_parameters):
     params = xtce_names(xtce_parameters)
     xtce_containers = BASE_CONTAINERS.copy()
     # Add containers for bare telemetry channels (pairs with TlmChan)
-    channels = fprime_dict["telemetryChannels"]
+    # The size of a vector channel is not a channel of its own: it is serialized ahead of the elements of its channel
+    sizes = {chan["vectorSizeOf"]: chan["name"] for chan in fprime_dict["telemetryChannels"] if "vectorSizeOf" in chan}
+    channels = [chan for chan in fprime_dict["telemetryChannels"] if "vectorSizeOf" not in chan]
+
+    def with_sizes(members):
+        """ Place the size of each vector channel ahead of it """
+        return [name for member in members for name in ([sizes[member]] if member in sizes else []) + [member]]
+
     xtce_containers.extend(
         [
             build_container(
                 chan,
-                [chan["name"]],
+                with_sizes([chan["name"]]),
                 "FPrimeTelemetryChannel",
                 "FPrimeChannelId",
                 params,
@@ -99,7 +106,7 @@ def generate_xtce_containers(fprime_dict, xtce_parameters):
             [
                 build_container(
                     packet,
-                    packet["members"],
+                    with_sizes(packet["members"]),
                     "FPrimeTelemetryPacket",
                     "FPrimePacketId",
                     params,

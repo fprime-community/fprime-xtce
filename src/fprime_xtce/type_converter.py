@@ -7,8 +7,10 @@ Copyright (c) 2026 LeStarch. All rights reserved.
 This software is Licensed under the Apache 2.0 License. See LICENSE for details.
 """
 
+import sys
 from collections.abc import Iterable, Mapping
 from .utilities import convert_to_xtce_reference
+from .vectors import SIZE_DECODER
 
 # Serialized width of a string's length prefix when the dictionary does not define FwSizeStoreType
 DEFAULT_STRING_SIZE_TAG_BITS = 16
@@ -72,7 +74,7 @@ def convert_type_definitions(fprime_type_def_or_defs, detected_string_types, dep
     elif kind == "struct":
         return convert_struct_definition(fprime_type_def_or_defs, detected_string_types, deployment)
     elif kind == "alias":
-        return convert_alias_definition(fprime_type_def_or_defs, deployment)
+        return convert_alias_definition(fprime_type_def_or_defs, deployment, is_command)
     elif kind == "integer":
         return _convert_integer_type(fprime_type_def_or_defs, deployment)
     elif kind == "float":
@@ -81,6 +83,12 @@ def convert_type_definitions(fprime_type_def_or_defs, detected_string_types, dep
         return _convert_boolean_type(fprime_type_def_or_defs, deployment)
     elif kind == "string":
         return _convert_string_type(fprime_type_def_or_defs, detected_string_types, deployment, is_command, size_tag_bits)
+    elif kind == "range":
+        return convert_range_type(fprime_type_def_or_defs, is_command)
+    elif kind == "vector":
+        return convert_vector_use(fprime_type_def_or_defs, detected_string_types, deployment, is_command)
+    elif kind == "vectorSize":
+        return convert_vector_size(fprime_type_def_or_defs, is_command)
     elif kind == "qualifiedIdentifier":
         # References to other types (enums, arrays, structs)
         # These need to be resolved in the type definitions section
@@ -140,6 +148,100 @@ def _convert_float_type(fprime_type_desc, deployment):
         }
     }
     
+    return xtce_type
+
+
+# Limits of the XTCE "long" used for integer valid ranges
+XTCE_LONG_MIN = -(2 ** 63)
+XTCE_LONG_MAX = 2 ** 63 - 1
+
+
+def _integer_valid_range(range_type):
+    """ XTCE integer valid range attributes of an F Prime range type
+
+    XTCE integer ranges are inclusive, so exclusive bounds move one toward the inside of the range. Bounds that are no
+    tighter than the base type, or that an XTCE long cannot hold, are left to the encoding of the base type.
+
+    A processor holds each bound as a signed 64-bit value, and assumes the largest such value when there is no upper
+    bound. A range admitting larger values thus cannot be expressed: any valid range would reject those values. Such a
+    range is not limited at all, with a warning.
+    """
+    base_type = range_type["baseType"]
+    signed = base_type.get("signed", False)
+    type_min = -(2 ** (base_type["size"] - 1)) if signed else 0
+    type_max = 2 ** (base_type["size"] - (1 if signed else 0)) - 1
+    valid_range = {}
+    for key, attribute, step, is_tighter in (
+        ("lowerBound", "minInclusive", 1, lambda value: value > type_min),
+        ("upperBound", "maxInclusive", -1, lambda value: value < type_max),
+    ):
+        bound = range_type.get(key)
+        if bound is None:
+            continue
+        value = bound["value"]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"Range {range_type.get('fppName', range_type['name'])} has non-integer bound: {value}")
+        value = value if bound["inclusive"] else value + step
+        if is_tighter(value) and XTCE_LONG_MIN <= value <= XTCE_LONG_MAX:
+            valid_range[attribute] = value
+    if valid_range and type_max > XTCE_LONG_MAX and "maxInclusive" not in valid_range:
+        print(f"[WARNING] range {range_type.get('fppName', range_type['name'])} admits values above {XTCE_LONG_MAX}, "
+              "which XTCE valid ranges cannot hold: its limits are not converted", file=sys.stderr)
+        return {}
+    return valid_range
+
+
+def _float_valid_range(range_type):
+    """ XTCE float valid range attributes of an F Prime range type """
+    valid_range = {}
+    for key, inclusive, exclusive in (
+        ("lowerBound", "minInclusive", "minExclusive"), ("upperBound", "maxInclusive", "maxExclusive")
+    ):
+        bound = range_type.get(key)
+        if bound is None:
+            continue
+        value = bound["value"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+            raise ValueError(f"Range {range_type.get('fppName', range_type['name'])} has non-numeric bound: {value}")
+        valid_range[inclusive if bound["inclusive"] else exclusive] = float(value)
+    return valid_range
+
+
+def convert_range_type(fprime_range_type, is_command=False, name=None):
+    """
+    Convert F Prime range type to the XTCE type of its base type with a valid range.
+
+    The type is encoded exactly as its base type. Telemetry types carry a ValidRange. Command argument types carry a
+    ValidRangeSet, which restricts the values that may be sent.
+
+    Args:
+        fprime_range_type: F Prime range type descriptor, named for XTCE (see utilities.name_range_types):
+            - kind: "range"
+            - baseType: integer or float type descriptor
+            - lowerBound, upperBound: optional bounds, each with "value" and "inclusive"
+        is_command: True if converting for commands, False for telemetry
+        name: name of the XTCE type, when it is not that of the range type (e.g. an alias of a range type)
+
+    Returns:
+        dict: XTCE IntegerParameterType or FloatParameterType structure
+    """
+    base_type = fprime_range_type["baseType"]
+    if base_type.get("kind") == "integer":
+        xtce_type = _convert_integer_type(base_type, None)
+        valid_range = _integer_valid_range(fprime_range_type)
+    elif base_type.get("kind") == "float":
+        xtce_type = _convert_float_type(base_type, None)
+        valid_range = _float_valid_range(fprime_range_type)
+    else:
+        raise ValueError(f"Range types must have an integer or float base type, found: {base_type.get('kind')}")
+    data = list(xtce_type.values())[0]
+    data["name"] = name if name is not None else fprime_range_type["name"]
+    data["shortDescription"] = fprime_range_type.get("fppName", fprime_range_type["name"])
+    if valid_range and is_command:
+        # Named so that the telemetry to command rewrite leaves this command-only construct alone
+        data["ValidRangeSet"] = [{"ValidRange": valid_range}]
+    elif valid_range:
+        data["ValidRange"] = valid_range
     return xtce_type
 
 
@@ -309,8 +411,79 @@ def convert_array_definition(fprime_array_def, detected_string_types, deployment
     Returns:
         dict: XTCE ArrayParameterType structure
     """
-    name = fprime_array_def["qualifiedName"]
-    array_size = fprime_array_def["size"]
+    return _array_type(fprime_array_def["qualifiedName"], fprime_array_def, {"FixedValue": fprime_array_def["size"] - 1},
+                       detected_string_types, deployment)
+
+
+def convert_vector_size(fprime_vector_size, is_command=False):
+    """
+    Convert the size of a vector held by another type to an XTCE IntegerParameterType limited to the maximum size.
+
+    The command type is the plain range type. The telemetry type is decoded by the fprime-yamcs plugin, which also
+    publishes the size as the parameter the items of the vector are sized by (see vectors module documentation).
+    YAMCS does not accept a custom decoder on an integer type, so the telemetry type is a string holding the size.
+
+    Args:
+        fprime_vector_size: size of a vector produced by vectors.expand_vectors, with fields:
+            - kind: "vectorSize"
+            - name: name of the size type
+            - range: range type descriptor of the size
+            - sizeParameter: reference to the parameter the decoded size is published as
+
+    Returns:
+        dict: XTCE IntegerParameterType (commands) or StringParameterType (telemetry) structure
+    """
+    size_range = fprime_vector_size["range"]
+    if is_command:
+        return convert_range_type(size_range, is_command, name=fprime_vector_size["name"])
+    arguments = f"{{parameter: {fprime_vector_size['sizeParameter']}, max: {size_range['upperBound']['value']}}}"
+    return {
+        "StringParameterType": {
+            "name": fprime_vector_size["name"],
+            "shortDescription": size_range.get("fppName", size_range["name"]),
+            "BinaryDataEncoding": {
+                "SizeInBits": {"FixedValue": size_range["baseType"]["size"]},
+                "FromBinaryTransformAlgorithm": {
+                    "name": "FprimeVectorSize",
+                    "AlgorithmText": {"language": "java", "#text": f"{SIZE_DECODER}({arguments})"},
+                },
+            },
+        }
+    }
+
+
+def convert_vector_use(fprime_vector_use, detected_string_types, deployment, is_command=False):
+    """
+    Convert one use of an F Prime vector type to an XTCE ArrayParameterType sized by another parameter.
+
+    Args:
+        fprime_vector_use: use of a vector produced by vectors.expand_vectors, with fields:
+            - kind: "vector"
+            - name: name of the array type for this use
+            - elementType: Type descriptor of vector elements
+            - sizeReference: reference to the parameter or argument holding the number of elements
+            - commandSizeReference: reference to use in commands, when it differs (optional)
+            - annotation: Description (optional)
+        detected_string_types: set to add strings to
+
+    Returns:
+        dict: XTCE ArrayParameterType structure
+    """
+    size_reference = fprime_vector_use["sizeReference"]
+    if is_command:
+        size_reference = fprime_vector_use.get("commandSizeReference", size_reference)
+    ending_index = {
+        "DynamicValue": {
+            "ParameterInstanceRef": {"parameterRef": size_reference},
+            # The last index is one less than the number of elements
+            "LinearAdjustment": {"slope": 1, "intercept": -1},
+        }
+    }
+    return _array_type(fprime_vector_use["name"], fprime_vector_use, ending_index, detected_string_types, deployment)
+
+
+def _array_type(name, fprime_array_def, ending_index, detected_string_types, deployment):
+    """ Build an XTCE ArrayParameterType of the given name and ending index from the elements of an F Prime type """
     element_type = fprime_array_def["elementType"]
 
     element_type_name = convert_to_xtce_reference(element_type["name"], deployment)
@@ -328,7 +501,7 @@ def convert_array_definition(fprime_array_def, detected_string_types, deployment
                 # Note: XTCE supports multi-dimensional arrays, F-Prime has 1D arrays
                 "Dimension": {
                     "StartingIndex": {"FixedValue": 0},
-                    "EndingIndex": {"FixedValue": array_size - 1}
+                    "EndingIndex": ending_index
                 }
             }
         }
@@ -427,7 +600,7 @@ def convert_struct_definition(fprime_struct_def, detected_string_types, deployme
     return xtce_type
 
 
-def convert_alias_definition(fprime_alias_def, deployment):
+def convert_alias_definition(fprime_alias_def, deployment, is_command=False):
     """
     Convert F Prime type alias definition to XTCE type reference.
 
@@ -455,7 +628,10 @@ def convert_alias_definition(fprime_alias_def, deployment):
     underlying_kind = underlying_type["kind"]
     
     # Create a new type that extends the aliased type
-    if underlying_kind == "integer":
+    if underlying_kind == "range":
+        # Defined in full, so that the valid range does not depend on how a processor inherits from base types
+        xtce_type = convert_range_type(underlying_type, is_command, name=name)
+    elif underlying_kind == "integer":
         xtce_type = {
             "IntegerParameterType": {
                 "name": name,
