@@ -212,8 +212,11 @@ def recurse_xml_dictionary(element: Optional[ET.Element], node_data: Dict[str, A
 
         for data_key in ordered_keys:
             data_value = node_data[data_key]
+            # Text of the current element, for elements that also carry attributes
+            if data_key == "#text":
+                element.text = str(data_value)
             # If the value is a list, create multiple child elements
-            if isinstance(data_value, list):
+            elif isinstance(data_value, list):
                 assert (
                     data_key[0].capitalize() == data_key[0]
                 ), f"List keys must be capitalized to create child elements: {data_key}"

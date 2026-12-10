@@ -8,27 +8,40 @@ channel, event parameter and command argument of a vector type is expanded into 
     <name>_size: the number of elements, of the length representation type of the vector limited to its maximum size
     <name>: an array sized by <name>_size, of an array type generated for this one use
 
-XTCE has no means for an array nested in another type to find its size. Types that hold a vector (e.g. a struct with
-a vector member, an array of vectors, a vector of vectors) are not converted, nor is anything that uses them.
+A vector held by another type (e.g. a struct with a vector member, an array of vectors, a vector of vectors) cannot
+be expanded that way, as its size is not an item of its own. Each vector type is thus also converted to an aggregate
+that matches its serialization, which the types holding the vector refer to:
+
+    <vector>: aggregate of "size" followed by "items"
+    <vector>_size: type of "size"
+    <vector>_items: array sized by "size"
+
+In commands, YAMCS finds the size of an array among the members of the aggregate holding the array. In telemetry it
+only looks among the parameters already extracted from the packet. The telemetry size type is therefore decoded by
+org.yamcs.mdb.FprimeVectorSizeDecoder of the fprime-yamcs plugin, which publishes each size it decodes as the
+parameter fprime_vector_size. The array reads the latest value of that parameter: the size that precedes it.
 
 Copyright (c) 2026 LeStarch. All rights reserved.
 
 This software is Licensed under the Apache 2.0 License. See LICENSE for details.
 """
-import sys
-
 from .utilities import convert_to_xtce_reference, range_type_name
 
 SIZE_SUFFIX = "_size"
+ITEMS_SUFFIX = "_items"
+SIZE_MEMBER = "size"
+ITEMS_MEMBER = "items"
+# Parameter the size of each vector nested in a telemetry type is published as, and the decoder that publishes it
+SIZE_PARAMETER = "fprime_vector_size"
+SIZE_DECODER = "org.yamcs.mdb.FprimeVectorSizeDecoder"
 
 
 class VectorAnalysis:
-    """Answers which types of a dictionary are, or hold, vectors"""
+    """Finds the vector types of a dictionary and builds the types that represent them in XTCE"""
 
     def __init__(self, type_definitions):
         """Index the type definitions of the dictionary by qualified name"""
         self.definitions = {definition["qualifiedName"]: definition for definition in type_definitions}
-        self._holds = {}
 
     def vector_of(self, type_descriptor):
         """Vector definition a type descriptor names, directly or through aliases, or None"""
@@ -43,41 +56,56 @@ class VectorAnalysis:
             type_descriptor = definition["type"]
         return None
 
-    def holds_vector(self, type_descriptor):
-        """True when the type descriptor names a vector or a type with a vector anywhere within it"""
-        if type_descriptor.get("kind") != "qualifiedIdentifier":
-            return False
-        definition = self.definitions.get(type_descriptor["name"])
-        return definition is not None and self.definition_holds_vector(definition)
+    def nested_definitions(self, vector, deployment):
+        """Type definitions that represent a vector held by another type: the aggregate, its size and its items"""
+        name = vector["qualifiedName"]
+        for suffix in (SIZE_SUFFIX, ITEMS_SUFFIX):
+            if f"{name}{suffix}" in self.definitions:
+                raise ValueError(f"Vector {name} needs the type name {name}{suffix}, which the dictionary defines")
+        size = {
+            "kind": "vectorSize",
+            "name": f"{name}{SIZE_SUFFIX}",
+            "qualifiedName": f"{name}{SIZE_SUFFIX}",
+            "range": self.size_type(vector),
+            "sizeParameter": convert_to_xtce_reference(SIZE_PARAMETER, deployment),
+        }
+        items = {
+            "kind": "vector",
+            "name": f"{name}{ITEMS_SUFFIX}",
+            "qualifiedName": f"{name}{ITEMS_SUFFIX}",
+            "elementType": vector["elementType"],
+            "maxSize": vector["maxSize"],
+            "sizeReference": size["sizeParameter"],
+            "commandSizeReference": SIZE_MEMBER,
+        }
+        aggregate = {
+            "kind": "struct",
+            "qualifiedName": name,
+            "members": {
+                SIZE_MEMBER: {"type": size, "index": 0,
+                              "annotation": f"Number of elements (at most {vector['maxSize']})"},
+                ITEMS_MEMBER: {"type": {"kind": "qualifiedIdentifier", "name": items["name"]}, "index": 1},
+            },
+        }
+        if "annotation" in vector:
+            aggregate["annotation"] = vector["annotation"]
+        return [size, items, aggregate]
 
-    def definition_holds_vector(self, definition):
-        """True when the type definition is a vector or has a vector anywhere within it"""
-        name = definition["qualifiedName"]
-        if name not in self._holds:
-            self._holds[name] = False  # Guards against definitions that refer to themselves
-            kind = definition.get("kind")
-            if kind == "vector":
-                held = True
-            elif kind == "alias":
-                held = self.holds_vector(definition["type"])
-            elif kind == "array":
-                held = self.holds_vector(definition["elementType"])
-            elif kind == "struct":
-                held = any(self.holds_vector(member["type"]) for member in definition["members"].values())
-            else:
-                held = False
-            self._holds[name] = held
-        return self._holds[name]
-
-    def convertible_definitions(self):
-        """Type definitions that convert to XTCE types: vectors convert per use, and their holders do not convert"""
+    def convertible_definitions(self, deployment):
+        """Type definitions that convert to XTCE types, with each vector replaced by the types that represent it"""
         convertible = []
         for definition in self.definitions.values():
-            if not self.definition_holds_vector(definition):
+            name = definition["qualifiedName"]
+            aliased = self.vector_of({"kind": "qualifiedIdentifier", "name": name})
+            if definition.get("kind") == "vector":
+                convertible.extend(self.nested_definitions(definition, deployment))
+            elif aliased is not None:
+                # An alias of a vector is the same aggregate under another name
+                aggregate = dict(self.nested_definitions(aliased, deployment)[-1], qualifiedName=name)
+                aggregate.pop("annotation", None)
+                convertible.append(dict(aggregate, **{k: definition[k] for k in ("annotation",) if k in definition}))
+            else:
                 convertible.append(definition)
-            elif definition.get("kind") != "vector" and self.vector_of(
-                    {"kind": "qualifiedIdentifier", "name": definition["qualifiedName"]}) is None:
-                warn(f"type {definition['qualifiedName']} holds a vector, which XTCE cannot represent: not converted")
         return convertible
 
     def size_type(self, vector):
@@ -108,13 +136,11 @@ class VectorAnalysis:
             deployment: root SpaceSystem name, used to reference the size parameter in telemetry
             is_command: True for command arguments, which reference the size argument by its bare name
         Returns:
-            [item] when it is not a vector, [size item, array item] when it is, None when it cannot be represented
+            [item] when it is not a vector, [size item, array item] when it is
         """
         vector = self.vector_of(item["type"])
         if vector is None:
-            return None if self.holds_vector(item["type"]) else [item]
-        if self.holds_vector(vector["elementType"]):
-            return None
+            return [item]
         size_name = f"{item['name']}{SIZE_SUFFIX}"
         qualified_use = f"{owner}.{item['name']}" if owner else item["name"]
         if is_command:
@@ -139,12 +165,12 @@ class VectorAnalysis:
 
 
 def expand_vectors(fprime_dict, deployment):
-    """ Rewrite a dictionary such that each use of a vector is a size item followed by an array item
+    """ Rewrite a dictionary such that vectors are made of types XTCE can represent
 
-    Type definitions that are or hold vectors are removed. Channels, event parameters and command arguments of a
-    vector type are each replaced by two items (see module documentation). The size item of a channel is marked with
-    "vectorSizeOf", naming the channel it sizes, as it is not a channel of its own. Channels, events and commands that
-    need a type XTCE cannot represent are removed with a warning, and removed channels are taken out of packets.
+    Each vector type definition is replaced by the aggregate, size and items types that represent it within other
+    types. Channels, event parameters and command arguments of a vector type are each replaced by two items (see
+    module documentation). The size item of a channel is marked with "vectorSizeOf", naming the channel it sizes, as
+    it is not a channel of its own. "vectorSizeParameter" names the parameter that carries the sizes of nested vectors.
 
     Args:
         fprime_dict: F Prime dictionary (loaded from JSON)
@@ -155,41 +181,25 @@ def expand_vectors(fprime_dict, deployment):
     analysis = VectorAnalysis(fprime_dict.get("typeDefinitions", []))
     if not any(definition.get("kind") == "vector" for definition in analysis.definitions.values()):
         return fprime_dict
-    expanded_dict = dict(fprime_dict, typeDefinitions=analysis.convertible_definitions())
+    expanded_dict = dict(fprime_dict, typeDefinitions=analysis.convertible_definitions(deployment),
+                         vectorSizeParameter=SIZE_PARAMETER)
 
-    channels, dropped = [], set()
+    channels = []
     for channel in fprime_dict.get("telemetryChannels", []):
         expansion = analysis.expand(channel, deployment=deployment)
-        if expansion is None:
-            warn(f"channel {channel['name']} holds a nested vector, which XTCE cannot represent: not converted")
-            dropped.add(channel["name"])
-        elif len(expansion) == 1:
+        if len(expansion) == 1:
             channels.append(channel)
         else:
             size_item, array_item = expansion
             # The size shares the component of the channel, the name of the channel is fully qualified
             channels.extend([dict(size_item, vectorSizeOf=channel["name"]), array_item])
     expanded_dict["telemetryChannels"] = channels
-    if dropped and "telemetryPacketSets" in fprime_dict:
-        expanded_dict["telemetryPacketSets"] = [
-            dict(packet_set, members=[
-                dict(packet, members=[member for member in packet["members"] if member not in dropped])
-                for packet in packet_set["members"]
-            ]) for packet_set in fprime_dict["telemetryPacketSets"]
-        ]
 
     for section, is_command in (("events", False), ("commands", True)):
-        items = []
-        for item in fprime_dict.get(section, []):
-            expansions = [analysis.expand(param, item["name"], deployment, is_command) for param in item["formalParams"]]
-            if None in expansions:
-                warn(f"{section[:-1]} {item['name']} holds a nested vector, which XTCE cannot represent: not converted")
-                continue
-            items.append(dict(item, formalParams=[param for expansion in expansions for param in expansion]))
-        expanded_dict[section] = items
+        expanded_dict[section] = [
+            dict(item, formalParams=[
+                expanded for param in item["formalParams"]
+                for expanded in analysis.expand(param, item["name"], deployment, is_command)
+            ]) for item in fprime_dict.get(section, [])
+        ]
     return expanded_dict
-
-
-def warn(message):
-    """Report something left out of the conversion"""
-    print(f"[WARNING] {message}", file=sys.stderr)

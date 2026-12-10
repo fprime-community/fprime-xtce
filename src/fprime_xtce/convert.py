@@ -153,6 +153,13 @@ def generate_xtce_parameters(fprime_dict, xtce_types, deployment, mode=Conversio
     if mode in [ConversionMode.TELEMETRY, ConversionMode.TELEMETRY_AND_EVENTS]:
       telemetry_parameters = [build_parameter(channel, deployment, "") for channel in fprime_dict["telemetryChannels"]]
       parameters = safe_combine(parameters, telemetry_parameters)
+      # Sizes of vectors nested in other types are published as this parameter while a packet is decoded
+      if "vectorSizeParameter" in fprime_dict:
+          parameters = safe_combine(parameters, [build_parameter({
+              "name": fprime_dict["vectorSizeParameter"],
+              "type": {"name": "I64", "kind": "integer"},
+              "annotation": "Size of the vector being decoded: used to decode vectors nested in other types",
+          }, deployment)])
     # Convert event formal parameters into XTCE Parameters, adding the event name as a prefix for collision avoidance
     if mode in [ConversionMode.TELEMETRY_AND_EVENTS]:
       event_parameters = [

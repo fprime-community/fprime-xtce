@@ -171,13 +171,6 @@ class TestRangeTypes(unittest.TestCase):
         _, data = self.convert(range_type("U8 in (--, --)", U8))
         self.assertNotIn("ValidRange", data)
 
-    def test_bounds_beyond_xtce_long(self):
-        """XTCE integer ranges are longs: a U64 bound above that is left to the encoding"""
-        _, data = self.convert(range_type("U64 in [1, 2^63 + 5]", U64, (1, True), (2 ** 63 + 5, True)))
-        self.assertEqual(data["ValidRange"], {"minInclusive": 1})
-        _, data = self.convert(range_type("U64 in [1, 2^63)", U64, (1, True), (2 ** 63, False)))
-        self.assertEqual(data["ValidRange"], {"minInclusive": 1, "maxInclusive": 2 ** 63 - 1})
-
     def test_float_bounds(self):
         """Float ranges keep exclusive bounds"""
         kind, data = self.convert(range_type("F32 in (0.0, 10.5]", F32, (0.0, False), (10.5, True)))
@@ -204,6 +197,21 @@ class TestRangeTypes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.convert(descriptor)
 
+    def test_unsigned_64_bit_range_above_signed_maximum(self):
+        """A range admitting values a signed 64-bit bound cannot hold is not limited, rather than limited wrongly"""
+        for descriptor in (
+            range_type("U64 in [1, --)", U64, (1, True)),
+            range_type("U64 in [1, 2^63]", U64, (1, True), (2 ** 63, True)),
+        ):
+            for is_command in (False, True):
+                _, data = self.convert(descriptor, is_command=is_command)
+                self.assertNotIn("ValidRange", data)
+                self.assertNotIn("ValidRangeSet", data)
+        _, data = self.convert(range_type("U64 in [1, 2^63)", U64, (1, True), (2 ** 63, False)))
+        self.assertEqual(data["ValidRange"], {"minInclusive": 1, "maxInclusive": 2 ** 63 - 1})
+        _, data = self.convert(range_type("U64 in [0, 2^64)", U64, (0, True), (2 ** 64, False)))
+        self.assertNotIn("ValidRange", data)
+
     def test_alias_of_range(self):
         """An alias of a range type is defined in full under the alias name"""
         alias = {"kind": "alias", "qualifiedName": "Rv.Percent", "type": percent(), "underlyingType": percent()}
@@ -223,16 +231,19 @@ class TestVectorAnalysis(unittest.TestCase):
         cls.dictionary = build_dictionary()
         cls.analysis = VectorAnalysis(cls.dictionary["typeDefinitions"])
 
-    def test_holders(self):
-        """Vectors, aliases of them and types with a vector within are found; other types are not"""
-        expected = {"Rv.Bytes": True, "Rv.Duties": True, "Rv.BytesAlias": True, "Rv.Holder": True, "Rv.Nested": True,
-                    "Rv.Limits": False, "Rv.Percents": False, "Rv.Percent": False, "FwSizeStoreType": False}
-        for name, held in expected.items():
-            self.assertEqual(self.analysis.holds_vector(identifier(name)), held, name)
-        self.assertFalse(self.analysis.holds_vector(U8))
-        self.assertFalse(self.analysis.holds_vector(identifier("Not.Defined")))
+    def test_vector_of(self):
+        """Vectors are found directly and through aliases; types that only hold a vector are not vectors"""
+        self.assertEqual(self.analysis.vector_of(identifier("Rv.Bytes"))["qualifiedName"], "Rv.Bytes")
         self.assertEqual(self.analysis.vector_of(identifier("Rv.BytesAlias"))["qualifiedName"], "Rv.Bytes")
-        self.assertIsNone(self.analysis.vector_of(identifier("Rv.Holder")))
+        for descriptor in (identifier("Rv.Holder"), identifier("Rv.Limits"), identifier("Not.Defined"), U8):
+            self.assertIsNone(self.analysis.vector_of(descriptor))
+
+    def test_generated_name_collision_rejected(self):
+        """A dictionary type named as a generated vector type is an error rather than a silent replacement"""
+        definitions = self.dictionary["typeDefinitions"] + [
+            {"kind": "alias", "qualifiedName": "Rv.Bytes_items", "type": U8, "underlyingType": U8}]
+        with self.assertRaises(ValueError):
+            VectorAnalysis(definitions).convertible_definitions("Deployment")
 
     def test_size_type_must_be_integer(self):
         """The length representation type must resolve to an integer"""
@@ -246,7 +257,6 @@ class TestVectorAnalysis(unittest.TestCase):
             {"kind": "alias", "qualifiedName": "A", "type": identifier("B"), "underlyingType": identifier("B")},
             {"kind": "alias", "qualifiedName": "B", "type": identifier("A"), "underlyingType": identifier("A")},
         ])
-        self.assertFalse(analysis.holds_vector(identifier("A")))
         self.assertIsNone(analysis.vector_of(identifier("A")))
 
     def test_no_vectors_is_identity(self):
@@ -256,17 +266,29 @@ class TestVectorAnalysis(unittest.TestCase):
         self.assertIs(expand_vectors(dictionary, "Deployment"), dictionary)
 
     def test_expansion(self):
-        """Each vector use becomes a size then an array; holders of nested vectors are removed"""
+        """Each vector use becomes a size then an array; each vector type becomes an aggregate of size and items"""
         original = copy.deepcopy(self.dictionary)
         expanded = expand_vectors(self.dictionary, "Deployment")
         self.assertEqual(self.dictionary, original, "The dictionary supplied must not be modified")
 
-        kinds = {definition["qualifiedName"] for definition in expanded["typeDefinitions"]}
-        self.assertFalse(kinds & {"Rv.Bytes", "Rv.Duties", "Rv.BytesAlias", "Rv.Holder", "Rv.Nested"})
-        self.assertTrue({"Rv.Limits", "Rv.Percents", "Rv.Percent"} <= kinds)
+        kinds = {definition["qualifiedName"]: definition["kind"] for definition in expanded["typeDefinitions"]}
+        for name in ("Rv.Bytes", "Rv.Duties", "Rv.BytesAlias", "Rv.Nested"):
+            self.assertEqual(kinds[name], "struct", name)
+        for name in ("Rv.Bytes", "Rv.Duties", "Rv.Nested"):
+            self.assertEqual((kinds[f"{name}_size"], kinds[f"{name}_items"]), ("vectorSize", "vector"), name)
+        self.assertNotIn("Rv.BytesAlias_size", kinds)
+        self.assertTrue({"Rv.Limits", "Rv.Percents", "Rv.Percent", "Rv.Holder"} <= set(kinds))
+        definitions = {definition["qualifiedName"]: definition for definition in expanded["typeDefinitions"]}
+        self.assertEqual(list(definitions["Rv.Nested"]["members"]), ["size", "items"])
+        self.assertEqual(definitions["Rv.BytesAlias"]["members"], definitions["Rv.Bytes"]["members"])
+        items = definitions["Rv.Nested_items"]
+        self.assertEqual(items["elementType"], identifier("Rv.Bytes"))
+        self.assertEqual((items["sizeReference"], items["commandSizeReference"]),
+                         ("/Deployment/fprime_vector_size", "size"))
+        self.assertEqual(expanded["vectorSizeParameter"], "fprime_vector_size")
 
         channels = {channel["name"]: channel for channel in expanded["telemetryChannels"]}
-        self.assertNotIn("Rv.comp.Holder", channels)
+        self.assertEqual(channels["Rv.comp.Holder"]["type"], identifier("Rv.Holder"))
         self.assertEqual(channels["Rv.comp.Bytes_size"]["vectorSizeOf"], "Rv.comp.Bytes")
         size_type = channels["Rv.comp.Bytes_size"]["type"]
         self.assertEqual((size_type["kind"], size_type["name"], size_type["baseType"]), ("range", "U16_le_4", U16))
@@ -278,16 +300,17 @@ class TestVectorAnalysis(unittest.TestCase):
         self.assertEqual(use["sizeReference"], "/Deployment/Rv/comp/Bytes_size")
         self.assertEqual(channels["Rv.comp.Bytes"]["id"], 503)
         self.assertEqual(expanded["telemetryPacketSets"][0]["members"][0]["members"],
-                         ["Rv.comp.Percent", "Rv.comp.Bytes", "Rv.comp.Duties"])
+                         ["Rv.comp.Percent", "Rv.comp.Bytes", "Rv.comp.Holder", "Rv.comp.Duties"])
 
         events = {event["name"]: event for event in expanded["events"]}
-        self.assertNotIn("Rv.comp.NestedSet", events)
+        size, values = events["Rv.comp.NestedSet"]["formalParams"]
+        self.assertEqual(values["type"]["elementType"], identifier("Rv.Bytes"))
         size, values = events["Rv.comp.BytesSet"]["formalParams"]
         self.assertEqual(size["name"], "values_size")
         self.assertEqual(values["type"]["sizeReference"], "/Deployment/Rv/comp/BytesSet/values_size")
 
         commands = {command["name"]: command for command in expanded["commands"]}
-        self.assertNotIn("Rv.comp.SET_HOLDER", commands)
+        self.assertIn("Rv.comp.SET_HOLDER", commands)
         params = commands["Rv.comp.SET_VECTORS"]["formalParams"]
         self.assertEqual([param["name"] for param in params],
                          ["before", "values_size", "values", "duties_size", "duties"])
@@ -394,11 +417,11 @@ class TestRangeVectorGeneration(unittest.TestCase):
                 self.assertIn(element.get("parameterRef").split("/")[-1], self.names("Parameter"))
 
     def test_vector_packet(self):
-        """Packets place each size ahead of its vector and leave out channels that are not converted"""
+        """Packets place each size ahead of its vector and keep every channel, so that offsets are preserved"""
         container = self.find("SequenceContainer", "Packet")
         entries = [entry.get("parameterRef") for entry in container.iter(f"{XTCE_NS}ParameterRefEntry")]
-        self.assertEqual(entries, ["Rv/comp/Percent", "Rv/comp/Bytes_size", "Rv/comp/Bytes", "Rv/comp/Duties_size",
-                                   "Rv/comp/Duties"])
+        self.assertEqual(entries, ["Rv/comp/Percent", "Rv/comp/Bytes_size", "Rv/comp/Bytes", "Rv/comp/Holder",
+                                   "Rv/comp/Duties_size", "Rv/comp/Duties"])
 
     def test_vector_command(self):
         """A vector argument is a size argument followed by an array sized by it"""
@@ -420,17 +443,41 @@ class TestRangeVectorGeneration(unittest.TestCase):
         self.assertEqual(dynamic.find(f"{XTCE_NS}ArgumentInstanceRef").get("argumentRef"), "values_size")
         self.assertEqual(dynamic.find(f"{XTCE_NS}LinearAdjustment").attrib, {"slope": "1", "intercept": "-1"})
 
-    def test_unrepresentable_items_reported(self):
-        """Types holding vectors, and their users, are left out with a warning"""
-        for name in ("Holder", "Nested", "Bytes", "BytesAlias"):
-            for tag in ("AggregateParameterType", "AggregateArgumentType", "ArrayParameterType", "ArrayArgumentType"):
-                self.assertNotIn(name, self.names(tag))
-        self.assertNotIn("SET_HOLDER", self.names("MetaCommand"))
-        self.assertNotIn("Holder", self.names("Parameter"))
-        for text in ("type Rv.Holder", "channel Rv.comp.Holder", "event Rv.comp.NestedSet",
-                     "command Rv.comp.SET_HOLDER"):
-            self.assertIn(text, self.result.stderr)
-        self.assertNotIn("Rv.BytesAlias", self.result.stderr)
+    def test_nested_vector_types(self):
+        """A vector held by another type is an aggregate of its size and an array sized by it"""
+        self.assertEqual(self.result.stderr, "")
+        for tag in ("AggregateParameterType", "AggregateArgumentType"):
+            for name in ("Bytes", "BytesAlias", "Nested"):
+                members = self.find(tag, name).iter(f"{XTCE_NS}Member")
+                self.assertEqual([member.get("name") for member in members], ["size", "items"], name)
+            holder = {member.get("name"): member.get("typeRef") for member in self.find(tag, "Holder").iter(f"{XTCE_NS}Member")}
+            self.assertEqual(holder["bytes"], "/TestDeployment/Rv/Bytes")
+        self.assertEqual(self.find("ArrayParameterType", "Nested_items").get("arrayTypeRef"), "/TestDeployment/Rv/Bytes")
+        self.assertIn("Holder", self.names("Parameter"))
+        self.assertIn("SET_HOLDER", self.names("MetaCommand"))
+
+    def test_nested_vector_telemetry_size(self):
+        """Telemetry: the size is decoded by the fprime-yamcs plugin, and sizes the array through its parameter"""
+        size_type = self.find("StringParameterType", "Bytes_size")
+        encoding = size_type.find(f"{XTCE_NS}BinaryDataEncoding")
+        self.assertEqual(encoding.find(f"{XTCE_NS}SizeInBits/{XTCE_NS}FixedValue").text, "16")
+        algorithm = encoding.find(f"{XTCE_NS}FromBinaryTransformAlgorithm/{XTCE_NS}AlgorithmText")
+        self.assertEqual(algorithm.get("language"), "java")
+        self.assertEqual(algorithm.text, "org.yamcs.mdb.FprimeVectorSizeDecoder"
+                                         "({parameter: /TestDeployment/fprime_vector_size, max: 4})")
+        self.assertEqual(self.find("StringParameterType", "Duties_size").find(
+            f"{XTCE_NS}BinaryDataEncoding/{XTCE_NS}SizeInBits/{XTCE_NS}FixedValue").text, "8")
+        reference = self.find("ArrayParameterType", "Bytes_items").find(f".//{XTCE_NS}ParameterInstanceRef")
+        self.assertEqual(reference.get("parameterRef"), "/TestDeployment/fprime_vector_size")
+        self.assertEqual(self.find("Parameter", "fprime_vector_size").get("parameterTypeRef"), "/TestDeployment/I64")
+
+    def test_nested_vector_command_size(self):
+        """Commands: the size is a plain limited integer member, which the array refers to by name"""
+        size_type = self.find("IntegerArgumentType", "Bytes_size")
+        self.assertEqual(size_type.find(f"{XTCE_NS}IntegerDataEncoding").get("sizeInBits"), "16")
+        self.assertEqual(size_type.find(f"{XTCE_NS}ValidRangeSet/{XTCE_NS}ValidRange").attrib, {"maxInclusive": "4"})
+        reference = self.find("ArrayArgumentType", "Bytes_items").find(f".//{XTCE_NS}ArgumentInstanceRef")
+        self.assertEqual(reference.get("argumentRef"), "size")
 
     def test_references_resolve(self):
         """Every type reference names a type that was generated"""
